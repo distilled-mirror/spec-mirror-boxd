@@ -119,6 +119,14 @@ service BoxdApi {
   // Forget a sign-in. It isn't revoked at Anthropic, OpenAI or Google; do that
   // from your account there.
   rpc DeleteAgentLogin(DeleteAgentLoginRequest)    returns (DeleteAgentLoginResponse);
+  // Claude Code only: turn Remote Control on or off for your sign-in in an
+  // organization. While it's on, every private machine of yours there runs
+  // Claude Code's Remote Control and shows up in the Claude apps (claude.ai,
+  // the desktop app and the mobile app), so you can start Claude Code sessions
+  // on it from there. A machine running it doesn't go to sleep on its own: it
+  // keeps running until you stop it or turn Remote Control off. Off by
+  // default; signing out (DeleteAgentLogin) turns it off.
+  rpc SetAgentLoginRemoteControl(SetAgentLoginRemoteControlRequest) returns (AgentLogin);
   rpc CreateNetwork(CreateNetworkRequest)   returns (CreateNetworkResponse);
   rpc ListNetworks(ListNetworksRequest)     returns (ListNetworksResponse);
   // Per-VM custom domains (one domain -> one VM). AddCustomDomain creates a
@@ -172,6 +180,10 @@ service BoxdApi {
   rpc CreateProxy(CreateProxyRequest)       returns (CreateProxyResponse);
   rpc DeleteProxy(DeleteProxyRequest)       returns (DeleteProxyResponse);
   rpc SetProxyPort(SetProxyPortRequest)     returns (SetProxyPortResponse);
+  // Whether a proxy requires a boxd sign-in: "on", "off", or
+  // "inherit" (follow the org default, see SetOrgProxyAuthDefault). Whoever
+  // may manage the machine may set it.
+  rpc SetProxyAuth(SetProxyAuthRequest)     returns (SetProxyAuthResponse);
   rpc UploadFile(UploadFileRequest)         returns (UploadFileResponse);
   // Streaming upload: lifts the 4 MiB single-message gRPC cap of UploadFile.
   // The first chunk carries vm_id/path/total_size; subsequent chunks carry
@@ -414,6 +426,15 @@ service BoxdApi {
   rpc SetOrgBotProtectionDefault(SetOrgBotProtectionDefaultRequest) returns (SetOrgBotProtectionDefaultResponse);
   rpc GetOrgBotProtectionDefault(GetOrgBotProtectionDefaultRequest) returns (GetOrgBotProtectionDefaultResponse);
 
+  // The org's default proxy sign-in: whether the proxies of the
+  // org's machines that inherit (ProxyInfo.auth_setting "inherit", every
+  // proxy until someone sets its own) require a boxd sign-in. It is not
+  // copied onto proxies: a change reaches every inheriting proxy at once,
+  // and a proxy with its own setting keeps it. Set requires org admin; Get is
+  // readable by any member.
+  rpc SetOrgProxyAuthDefault(SetOrgProxyAuthDefaultRequest) returns (SetOrgProxyAuthDefaultResponse);
+  rpc GetOrgProxyAuthDefault(GetOrgProxyAuthDefaultRequest) returns (GetOrgProxyAuthDefaultResponse);
+
   // The org's machine limit (how many machines it may have at once) and
   // asking for a higher one. Get is readable by any member, with a login or
   // an API key issued for the org. Request is the org owner's: with their
@@ -455,8 +476,10 @@ service BoxdApi {
   // configured, same fallback the console relies on.
   rpc InviteOrgMember(InviteOrgMemberRequest) returns (InviteOrgMemberResponse);
   rpc RevokeOrgInvite(RevokeOrgInviteRequest) returns (RevokeOrgInviteResponse);
-  // Refused for an org owner/admin (only the platform can remove those) or a member
-  // who still owns VMs billed to this org — same guardrails as the console.
+  // Refused for an org owner/admin (only the platform can remove those). A
+  // member who still owns machines billed to this org (shared or private) is
+  // refused too, with the machines named, unless `delete_machines` asks for
+  // them to be deleted with the removal. Same rules as the console.
   rpc RemoveOrgMember(RemoveOrgMemberRequest) returns (RemoveOrgMemberResponse);
   // Promote a member to admin, or demote an admin back to member. Refused for
   // the owner (ownership is transferred by the platform) and for a target
@@ -520,8 +543,8 @@ message VmConfig {
   // machine opened itself don't keep it awake. `optional`: set (true or
   // false) is this machine's value. Unset means "not requested": a new
   // machine takes its org's default (SetOrgIdleIgnoreOutboundDefault, the
-  // platform's setting when the org has none, off until an operator sets
-  // one), and a fork or restore-from-snapshot keeps the
+  // platform's setting when the org has none; until an operator sets one,
+  // off for Linux and on for Windows), and a fork or restore-from-snapshot keeps the
   // source's value. SetIdleIgnoreOutbound changes it afterwards. Was a plain
   // bool in older versions: a client built against that never sends false on
   // the wire, so it reads as unset here.
@@ -552,6 +575,10 @@ message NetworkConfig {
 message ProxyEntry {
   string name = 1;
   uint32 port = 2;  // 0 = auto-detect
+  // Require a boxd sign-in: "on" | "off" | "inherit"; "" = inherit (the org
+  // default). On a create from a snapshot that already has this route, "on"
+  // or "off" replaces the snapshot's setting.
+  string auth = 3;
 }
 
 message VolumeMount {
@@ -1021,7 +1048,7 @@ message GetVmResponse {
 
   // The idle clock behind auto-suspend and auto-hibernate ignores
   // connections the machine opened itself; only inbound connections keep it
-  // awake. Default false. See VmConfig.idle_ignore_outbound.
+  // awake. See VmConfig.idle_ignore_outbound for the default.
   bool idle_ignore_outbound = 32;
 
   // How far bot protection reaches:
@@ -1281,6 +1308,10 @@ message ListVmsRequest {
   repeated string label_selector = 3;
   // Also count the org's machines in its other regions (`elsewhere`).
   bool with_elsewhere = 4;
+  // Only the machines this person owns: a user id, or a GitHub username
+  // (without the @). Empty = everyone's. It narrows what the caller can
+  // already list; another member's private machines stay out of it.
+  string owner = 5;
 }
 message ListVmsResponse {
   repeated GetVmResponse vms = 1;
@@ -1517,7 +1548,12 @@ message AddCustomDomainResponse {
   CustomDomainInfo domain = 1;
 }
 
-message ListCustomDomainsRequest {}
+// Lists the custom domains on the caller's own machines in one org.
+message ListCustomDomainsRequest {
+  // Org context (name or id), like ListVms: empty = the caller's default org
+  // (for an API key fenced to an org: that org). The caller must be a member.
+  string org = 1;
+}
 message ListCustomDomainsResponse {
   repeated CustomDomainInfo domains = 1;
 }
@@ -1822,6 +1858,21 @@ message ProxyInfo {
   // rendered inside `port_display`, and to what the proxy picks: the locked port when
   // port_mode="locked", else the detected port, falling back to 8000.
   uint32 effective_port = 9;
+
+  // Authenticated proxies. `auth`: whether a visitor must be signed
+  // in to boxd, with access to the machine, before this proxy forwards
+  // anything. `auth_setting`: the proxy's own setting, "on" | "off" |
+  // "inherit". `auth_source`: where `auth` comes from, "proxy" (its own
+  // setting) or "org" (it inherits the org default).
+  bool   auth         = 10;
+  string auth_setting = 11;
+  string auth_source  = 12;
+  // Whether boxd answers CORS preflights (an OPTIONS with Origin and
+  // Access-Control-Request-Method) for this proxy without a sign-in, so a
+  // page on another address of the same machine can call it with the
+  // visitor's sign-in. Preflights from any other origin are refused, and
+  // none reaches the app. Only matters while `auth`.
+  bool   auth_preflight = 13;
 }
 
 // Proxy NODES (cluster infrastructure), distinct from ProxyInfo above.
@@ -1852,6 +1903,9 @@ message CreateProxyRequest {
   uint32 port    = 3;
   // Machine id OR name. Preferred over `vm_name`.
   string vm      = 4;
+  // Require a boxd sign-in: "on" | "off" | "inherit"; "" = inherit
+  // (the org default).
+  string auth    = 5;
 }
 
 message CreateProxyResponse {
@@ -1859,6 +1913,34 @@ message CreateProxyResponse {
   string vm_name = 2;
   string domain  = 3;
   uint32 port    = 4;
+  // The new proxy's sign-in, see ProxyInfo.auth / auth_setting / auth_source.
+  // A server that predates proxy sign-in leaves `auth_setting` empty: it
+  // ignored `CreateProxyRequest.auth`, so the proxy requires no sign-in.
+  bool   auth         = 5;
+  string auth_setting = 6;
+  string auth_source  = 7;
+}
+
+message SetProxyAuthRequest {
+  string vm   = 1;  // machine id OR name
+  // The proxy's name; "" or "@" (or the machine's name) is the default
+  // proxy, which also serves `www.<vm>`.
+  string name = 2;
+  // "on" | "off" | "inherit" (follow the org default); "" leaves it as it
+  // is. At least one of `auth` and `allow_preflight` is required.
+  string auth = 3;
+  // Answer CORS preflights from the machine's other addresses without a
+  // sign-in, see ProxyInfo.auth_preflight. Absent leaves it as it is.
+  optional bool allow_preflight = 4;
+}
+
+message SetProxyAuthResponse {
+  // The proxy as it now resolves, see ProxyInfo.auth / auth_setting /
+  // auth_source / auth_preflight.
+  bool   auth           = 1;
+  string auth_setting   = 2;
+  string auth_source    = 3;
+  bool   auth_preflight = 4;
 }
 
 message DeleteProxyRequest {
@@ -2379,6 +2461,9 @@ message CompleteAgentLoginRequest {
   string code    = 3;  // PASTE_CODE: the code the page showed after you approved
   string handle  = 4;  // DEVICE_CODE: StartAgentLogin's `handle`
   string org     = 5;  // as in StartAgentLogin
+  // Claude Code only: also turn Remote Control on (SetAgentLoginRemoteControl).
+  // False leaves it as it is: off for a new sign-in.
+  bool   remote_control = 6;
 }
 
 message CompleteAgentLoginResponse {
@@ -2404,6 +2489,15 @@ message DeleteAgentLoginRequest {
 
 message DeleteAgentLoginResponse {}
 
+// `vm_id`, `harness` and `org` as in StartAgentLogin; `harness` must be
+// Claude Code's. Refused when you aren't signed in there.
+message SetAgentLoginRemoteControlRequest {
+  string vm_id          = 1;
+  string harness        = 2;
+  string org            = 3;
+  bool   remote_control = 4;
+}
+
 // Your sign-in to one agent in one organization.
 message AgentLogin {
   string harness       = 1;
@@ -2411,6 +2505,9 @@ message AgentLogin {
   string account       = 3;  // the account's email, when the provider says
   string org_id        = 4;  // the organization it's kept in
   int64  updated_at_ms = 5;  // the last sign-in or refresh; 0 when signed out
+  // Claude Code: Remote Control is on, so your private machines in this
+  // organization show up in the Claude apps (SetAgentLoginRemoteControl).
+  bool   remote_control = 6;
 }
 
 message AgentEventsRequest {
@@ -3581,6 +3678,22 @@ message GetOrgBotProtectionDefaultResponse {
   string platform_mode = 3;
 }
 
+message SetOrgProxyAuthDefaultRequest {
+  string org_id  = 1;  // name or id; "" = your home org
+  bool   enabled = 2;
+}
+
+message SetOrgProxyAuthDefaultResponse {}
+
+message GetOrgProxyAuthDefaultRequest {
+  string org_id = 1;  // name or id; "" = your home org
+}
+
+message GetOrgProxyAuthDefaultResponse {
+  // Whether the org's inheriting proxies require a boxd sign-in.
+  bool enabled = 1;
+}
+
 // --- Org creation & membership ---
 
 message CreateOrgRequest {
@@ -3611,6 +3724,17 @@ message OrgMemberInfo {
   string role            = 2;  // "owner" | "admin" | "member"
   string display_name    = 3;  // "" when the member has none set
   string github_username = 4;  // "" when not signed in via GitHub
+  // The machines this member owns that the org pays for, shared and private,
+  // by name: what removing them would delete with
+  // `RemoveOrgMemberRequest.delete_machines`. Filled for an org admin's
+  // session or API key, which see the same machines in GetOrgUsage; empty
+  // for a plain member and for a credential from inside a machine.
+  repeated OrgMemberMachine machines = 5;
+}
+message OrgMemberMachine {
+  string id     = 1;
+  string name   = 2;
+  bool   shared = 3;  // shared with the org; false = private to its owner
 }
 message OrgInviteInfo {
   string token      = 1;
@@ -3653,8 +3777,16 @@ message RevokeOrgInviteResponse {}
 message RemoveOrgMemberRequest {
   string org_id  = 1;  // name or id; "" = your home org
   string user_id = 2;
+  // Delete every machine the member owns that this org pays for, shared and
+  // private, then remove them. Without it the removal is refused while they
+  // own any (FAILED_PRECONDITION, naming the machines). Deleting is permanent.
+  bool delete_machines = 3;
 }
-message RemoveOrgMemberResponse {}
+message RemoveOrgMemberResponse {
+  // The names of the machines `delete_machines` deleted; empty when it
+  // deleted none.
+  repeated string deleted_machines = 1;
+}
 
 message SetOrgMemberRoleRequest {
   string org_id  = 1;  // name or id; "" = your home org
