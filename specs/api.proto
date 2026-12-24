@@ -1104,6 +1104,11 @@ message GetVmResponse {
   uint32 rdp_port         = 44;
   bool   rdp_disabled     = 45;
   bool   rdp_password_set = 46;
+  // Why the machine is `failed`: a sentence from the step that failed it ("the create
+  // failed: ...", "Windows didn't report ready within 15 minutes ..."). "" when it isn't failed,
+  // failed with no reason given (before every node of the cluster could record one), or on a
+  // server from before this field.
+  string failure_reason   = 47;
 }
 
 // Patch a machine's spec (GetVmResponse.spec).
